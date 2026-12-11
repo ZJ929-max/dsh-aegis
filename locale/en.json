@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Aegis permission gate",
+    "description": "DSH plugin permission model: preflight load gate, Cell start gate, runtime approvals and audit. Approval UI is token-gated.",
+    "detail": "docs/DETAIL.md"
+  }
+}

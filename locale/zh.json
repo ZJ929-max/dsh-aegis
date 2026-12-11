@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Aegis 权限门",
+    "description": "DSH 插件权限模型：启动前加载门、Cell 启动门、运行时审批与审计。页内不提供批准按钮，审批页需 token。",
+    "detail": "docs/DETAIL.md"
+  }
+}

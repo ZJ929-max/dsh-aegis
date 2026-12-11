@@ -8,7 +8,8 @@ process.env.DSH_HOME = tmp
 
 const { resolveProfile, contentHash } = await import('../lib/resolve.mjs')
 const { evaluate, planApply, apply, revert } = await import('../lib/gate.mjs')
-const { loadPolicy, savePolicy, grant, revoke, markUsed, prune, decide } = await import('../lib/policy.mjs')
+const { loadPolicy, savePolicy, grant, revoke, markUsed, prune, decide, audit, verifyChain, verifyAudit, auditPath, auditAnchorPath, policyPath, sha } = await import('../lib/policy.mjs')
+const { guardEntries, installGuard } = await import('../lib/guard.mjs')
 
 const profileDir = path.join(tmp, 'profiles', 'test')
 const nm = path.join(profileDir, 'node_modules')
@@ -130,6 +131,147 @@ check('confused deputy：A 的授权不作用于 B', () => {
   policy.plugins.A = { decision: 'allow', grants: [{ cap: 'fs.read', scope: 'C:/x' }] }
   assert.equal(decide(policy.plugins.A, 'fs.read', 'C:/x'), 'allow')
   assert.equal(decide(policy.plugins.B, 'fs.read', 'C:/x'), 'prompt')
+})
+
+check('门禁不会 disable 自己的 loader（自锁回归）', () => {
+  const infraProfile = path.join(tmp, 'profiles', 'infra')
+  const infraNm = path.join(infraProfile, 'node_modules')
+  write(path.join(infraProfile, 'package.json'), { dsh: { profile: { bundles: ['@deepseek-ai/core', 'infra-meta'] } } })
+  write(path.join(infraNm, 'infra-meta', 'package.json'), { name: 'infra-meta', version: '1.0.0', dsh: { bundle: { patch: ['./p.yml'] } } })
+  write(path.join(infraNm, 'infra-meta', 'p.yml'), '- insert:\n    - id: aegis-bootstrap\n      name: dsh-aegis\n')
+  write(path.join(infraNm, 'dsh-aegis', 'package.json'), { name: 'dsh-aegis', version: '0.1.0' })
+  write(path.join(infraNm, 'dsh-aegis', 'index.js'), 'export default {}\n')
+  const policy = loadPolicy()
+  const { rows } = evaluate(infraProfile, policy)
+  const meta = rows.find((r) => r.name === 'infra-meta')
+  grant(policy, 'infra-meta', { version: meta.version, hash: meta.hash, caps: meta.caps })
+  savePolicy(policy)
+  const plan = planApply(infraProfile)
+  assert.ok(plan.keep.includes('infra-meta'))
+  assert.equal(plan.disable.some((d) => d.id === 'aegis-bootstrap'), false)
+})
+
+try {
+  const goodDir = path.join(nm, 'guard-good')
+  const badDir = path.join(nm, 'guard-bad')
+  write(path.join(goodDir, 'package.json'), { name: 'guard-good', version: '1.0.0' })
+  write(path.join(goodDir, 'index.js'), 'export default {}\n')
+  write(path.join(badDir, 'package.json'), { name: 'guard-bad', version: '1.0.0' })
+  write(path.join(badDir, 'index.js'), 'export default {}\n')
+  const policy = loadPolicy()
+  grant(policy, 'guard-good', { version: '1.0.0', hash: contentHash(goodDir), caps: [] })
+  savePolicy(policy)
+  const updates = []
+  const entry = (id, name, disabled = false) => ({ id, options: { name }, disabled, update: async (opts) => { updates.push({ id, opts }) } })
+  const disabled = await guardEntries([
+    entry('good', 'guard-good'),
+    entry('bad', 'guard-bad'),
+    entry('core', '@deepseek-ai/dsh-base'),
+    entry('self', 'dsh-aegis'),
+    entry('off', 'guard-bad', true),
+  ], { profileDir, policy: loadPolicy() })
+  assert.deepEqual(disabled.map((d) => d.name), ['guard-bad'])
+  assert.deepEqual(updates.map((u) => u.id), ['bad'])
+  assert.deepEqual(updates[0].opts, { disabled: true })
+  const guardPatch = fs.readFileSync(path.join(profileDir, 'cordis.patch.yml'), 'utf8')
+  assert.ok(guardPatch.includes('aegis guard disables'))
+  assert.ok(guardPatch.includes('- id: bad'))
+  passed++
+  console.log('ok   B 守卫只 disable 未批准的第三方条目')
+} catch (e) {
+  console.log('FAIL B 守卫只 disable 未批准的第三方条目\n     ' + e.message)
+  process.exitCode = 1
+}
+
+try {
+  const handlers = {}
+  const live = [{ id: 'g', options: { name: 'guard-good' }, disabled: false, update: async () => {} }]
+  const updates2 = []
+  const ctx = {
+    on (name, fn) { handlers[name] = fn; return () => { delete handlers[name] } },
+    get (name) {
+      if (name === 'loader') return { entries: () => live }
+      if (name === 'profileContext') return { dir: profileDir }
+      return undefined
+    },
+  }
+  const dispose = installGuard(ctx)
+  live.push({ id: 'b', options: { name: 'guard-bad' }, disabled: false, update: async (opts) => { updates2.push({ id: 'b', opts }) } })
+  handlers['plugin-manager/changed']()
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.deepEqual(updates2.map((u) => u.id), ['b'])
+  assert.deepEqual(updates2[0].opts, { disabled: true })
+  dispose()
+  assert.equal(handlers['plugin-manager/changed'], undefined)
+  passed++
+  console.log('ok   B 守卫监听 plugin-manager/changed')
+} catch (e) {
+  console.log('FAIL B 守卫监听 plugin-manager/changed\n     ' + e.message)
+  process.exitCode = 1
+}
+
+check('profile-patch 的 aegis-bootstrap 不阻塞 apply', () => {
+  const patchProfile = path.join(tmp, 'profiles', 'infra-patch')
+  write(path.join(patchProfile, 'package.json'), { dsh: { profile: { bundles: ['@deepseek-ai/core'] } } })
+  write(path.join(patchProfile, 'cordis.patch.yml'), '- insert:\n    - id: aegis-bootstrap\n      name: dsh-aegis\n')
+  write(path.join(patchProfile, 'node_modules', 'dsh-aegis', 'package.json'), { name: 'dsh-aegis', version: '0.1.0' })
+  write(path.join(patchProfile, 'node_modules', 'dsh-aegis', 'index.js'), 'export default {}\n')
+  const plan = planApply(patchProfile)
+  assert.deepEqual(plan.blockers, [])
+  assert.equal(plan.disable.some((d) => d.id === 'aegis-bootstrap'), false)
+})
+
+check('apply 清除 guard 块', () => {
+  const cleanProfile = path.join(tmp, 'profiles', 'guard-clean')
+  write(path.join(cleanProfile, 'package.json'), { dsh: { profile: { bundles: ['@deepseek-ai/core'] } } })
+  write(path.join(cleanProfile, 'cordis.patch.yml'), '# >>> aegis guard disables >>>\n- id: stale\n  disabled: true\n# <<< aegis guard disables <<<\n')
+  apply(cleanProfile, { write: true, confirm: true })
+  const text = fs.existsSync(path.join(cleanProfile, 'cordis.patch.yml')) ? fs.readFileSync(path.join(cleanProfile, 'cordis.patch.yml'), 'utf8') : ''
+  assert.ok(!text.includes('aegis guard disables'))
+})
+
+check('policy HMAC 链：篡改失配、无 HMAC 旧链仅告警', () => {
+  const policy = loadPolicy()
+  policy.plugins.hmacTest = { decision: 'allow', grants: [] }
+  savePolicy(policy)
+  assert.equal(verifyChain().ok, true)
+  assert.equal(verifyChain().legacy, false)
+  const file = policyPath()
+  const tampered = JSON.parse(fs.readFileSync(file, 'utf8'))
+  tampered.plugins.hmacTest.decision = 'deny'
+  fs.writeFileSync(file, JSON.stringify(tampered, null, 2) + '\n')
+  assert.equal(verifyChain().ok, false)
+  const legacy = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const payload = JSON.stringify({ version: legacy.version, plugins: legacy.plugins })
+  legacy.chain.hash = sha(payload + (legacy.chain.prev ?? ''))
+  delete legacy.chain.hmac
+  fs.writeFileSync(file, JSON.stringify(legacy, null, 2) + '\n')
+  assert.equal(verifyChain().ok, true)
+  assert.equal(verifyChain().legacy, true)
+  savePolicy(loadPolicy())
+  assert.equal(verifyChain().legacy, false)
+})
+
+check('audit 链：尾部截断被 anchor 发现', () => {
+  try { fs.rmSync(auditPath(), { force: true }) } catch {}
+  try { fs.rmSync(auditAnchorPath(), { force: true }) } catch {}
+  audit({ event: 't1' })
+  audit({ event: 't2' })
+  audit({ event: 't3', hash: 'content-hash' })
+  assert.equal(verifyAudit().ok, true)
+  const lines = fs.readFileSync(auditPath(), 'utf8').trim().split('\n')
+  fs.writeFileSync(auditPath(), lines[0] + '\n')
+  const truncated = verifyAudit()
+  assert.equal(truncated.ok, false)
+  assert.ok(String(truncated.reason).includes('truncated') || String(truncated.reason).includes('anchor'))
+})
+
+check('loadPolicy 损坏时显式失败，缺失才是空策略', () => {
+  const corrupt = path.join(tmp, 'corrupt-policy.json')
+  fs.writeFileSync(corrupt, '{not json')
+  assert.throws(() => loadPolicy(corrupt), /valid JSON/)
+  const missing = path.join(tmp, 'missing-policy.json')
+  assert.deepEqual(loadPolicy(missing).plugins, {})
 })
 
 console.log('\n' + passed + ' checks passed')

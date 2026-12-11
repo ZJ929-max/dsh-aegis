@@ -1,6 +1,6 @@
 param(
   [string]$Profile = 'desktop',
-  [string]$Ref = 'v0.1.0'
+  [string]$Ref = 'main'
 )
 $ErrorActionPreference = 'Stop'
 $dsh = (Get-Command dsh -ErrorAction SilentlyContinue).Source
@@ -18,4 +18,5 @@ if ($json.dsh.profile.bundles -notcontains 'dsh-aegis') {
   $json | ConvertTo-Json -Depth 20 | Set-Content $pkgPath -Encoding utf8
 }
 Write-Host "Installed dsh-aegis into $Profile. Backup: $backup"
-Write-Host "Restart DSH, then run: aegis doctor"
+Write-Host "Restart DSH, then run: aegis doctor --profile $Profile"
+Write-Host "Verify files: node scripts/verify-install.mjs --profile $Profile"

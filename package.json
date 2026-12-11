@@ -1,9 +1,9 @@
 {
   "name": "dsh-aegis",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
   "type": "module",
-  "description": "DSH plugin permission model: load gate + permissioned Native Cell + dynamic approvals. 权限审批页: http://127.0.0.1:47812/",
+  "description": "DSH plugin permission model: load gate + permissioned Native Cell + dynamic approvals. 权限审批页: http://127.0.0.1:47812/（token 见 DSH 日志或 ~/.dsh/aegis/runtime/）",
   "exports": {
     ".": "./bootstrap/index.js",
     "./plugin": "./bootstrap/index.js",
@@ -15,8 +15,8 @@
     }
   },
   "bin": { "aegis": "./bin/aegis.mjs" },
-  "files": ["bootstrap", "lib", "bin", "cordis.patch.yml", "README.md", "LICENSE"],
-  "scripts": { "test": "node test/core.test.mjs" },
+  "files": ["bootstrap", "lib", "bin", "locale", "docs/DETAIL.md", "docs/ARCHITECTURE.md", "docs/DISTRIBUTION.md", "docs/ROADMAP.md", "cordis.patch.yml", "README.md", "LICENSE"],
+  "scripts": { "test": "node scripts/test-all.mjs", "verify-install": "node scripts/verify-install.mjs" },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ZJ929-max/dsh-aegis.git"

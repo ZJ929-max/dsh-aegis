@@ -9,6 +9,9 @@ import net from 'node:net'
 import http from 'node:http'
 import https from 'node:https'
 import dns from 'node:dns'
+import tls from 'node:tls'
+import dgram from 'node:dgram'
+import http2 from 'node:http2'
 
 const pluginPath = process.argv[2]
 const pluginId = process.env.AEGIS_PLUGIN ?? 'unknown'
@@ -80,18 +83,68 @@ fs.writeFile = (file, data, options, callback) => {
     .catch((error) => callback?.(error))
 }
 
-// Node 24's --permission does not cover net/http/dns, so deny direct network
-// access at the module boundary. Plugins must use the fetch shim (Broker) or
-// fail closed; a native addon can still bypass this and is documented as residual.
-const denyNet = (api) => () => {
+// Node's --permission does not cover net/http/dns, so deny direct network
+// access at the module boundary before the plugin is imported. Plugins must
+// use the fetch shim (Broker) or fail closed.
+//
+// Residual risks (NOT fixed here, measured in test/net-bypass.test.mjs):
+//   - ESM named imports of builtins may hold pre-patch function snapshots
+//     (e.g. `import { connect } from 'node:net'`) because cell-host's own
+//     import instantiates the builtin ESM facade before these patches run.
+//     The test records the real per-API result; anything not blocked is a
+//     documented hole, not a silent assumption.
+//   - native addons, process.binding(), worker_threads and createRequire()
+//     loading a copied socket implementation are outside this JS layer.
+const deny = (api) => {
   const error = new Error('network access denied by Aegis Cell: ' + api)
   error.code = 'EACCES_PERMISSION'
   throw error
 }
-for (const key of ['connect', 'createConnection']) net[key] = denyNet('net.' + key)
-for (const key of ['request', 'get']) http[key] = denyNet('http.' + key)
-for (const key of ['request', 'get']) https[key] = denyNet('https.' + key)
-for (const key of ['lookup', 'resolve', 'resolve4', 'resolve6']) dns[key] = denyNet('dns.' + key)
+const denySync = (api) => function () { return deny(api) }
+const denyAsync = (api) => async function () { return deny(api) }
+const install = (target, keys, make, prefix) => {
+  for (const key of keys) {
+    try {
+      if (target && typeof target[key] === 'function') target[key] = make(prefix + key)
+    } catch {}
+  }
+}
+install(net, ['connect', 'createConnection', 'createServer'], denySync, 'net.')
+install(http, ['request', 'get', 'createServer'], denySync, 'http.')
+install(https, ['request', 'get', 'createServer'], denySync, 'https.')
+install(tls, ['connect', 'createServer'], denySync, 'tls.')
+install(dgram, ['createSocket'], denySync, 'dgram.')
+install(http2, ['connect', 'createServer'], denySync, 'http2.')
+// Every TCP/TLS connection is a net.Socket (or subclass) underneath; this is
+// what catches `new net.Socket().connect(port, host)`.
+try { net.Socket.prototype.connect = denySync('net.Socket.prototype.connect') } catch {}
+// Named imports of net.createServer/dgram.createSocket can hold the pre-patch
+// factory (measured in test/net-bypass.test.mjs). Catch the actual I/O step
+// underneath: Server.listen and dgram bind/send.
+try { net.Server.prototype.listen = denySync('net.Server.prototype.listen') } catch {}
+try { dgram.Socket.prototype.bind = denySync('dgram.Socket.prototype.bind') } catch {}
+try { dgram.Socket.prototype.send = denySync('dgram.Socket.prototype.send') } catch {}
+try { http.Agent.prototype.createConnection = denySync('http.Agent.createConnection') } catch {}
+try { https.Agent.prototype.createConnection = denySync('https.Agent.createConnection') } catch {}
+
+const installDns = (namespace, prefix, make) => {
+  for (const key of Object.getOwnPropertyNames(namespace ?? {})) {
+    if (!/^(lookup|resolve)/.test(key) || typeof namespace[key] !== 'function') continue
+    try { namespace[key] = make(prefix + key) } catch {}
+  }
+}
+installDns(dns, 'dns.', denySync)
+installDns(dns.promises, 'dns.promises.', denyAsync)
+for (const key of ['resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCname', 'resolveMx', 'resolveNs', 'resolveSrv', 'resolveTxt']) {
+  try {
+    if (typeof dns.Resolver?.prototype?.[key] === 'function') dns.Resolver.prototype[key] = denySync('dns.Resolver.' + key)
+  } catch {}
+}
+
+// WebSocket is a global, not a builtin module export.
+try {
+  globalThis.WebSocket = function WebSocket () { deny('WebSocket') }
+} catch {}
 
 process.on('message', (msg) => {
   if (!msg) return

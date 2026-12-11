@@ -24,7 +24,7 @@ const ctx = {
   effect (fn) { fn() },
   logger: { info () {}, warn () {}, error () {} },
 }
-apply(ctx, { pruneAfterDays: 0 })
+apply(ctx, { pruneAfterDays: 0, testMode: true })
 const waitFor = async (fn, ms = 5000) => {
   const start = Date.now()
   while (Date.now() - start < ms) {

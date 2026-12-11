@@ -19,7 +19,7 @@ const port = server.address().port
 const url = 'http://127.0.0.1:' + port + '/x'
 
 const policy = loadPolicy()
-grant(policy, 'netdemo', { version: '1', hash: 'h', caps: ['net'], scopes: { net: url } })
+grant(policy, 'test:fetch-plugin', { version: '1', hash: 'h', caps: ['net'], scopes: { net: url } })
 savePolicy(policy)
 
 const defs = new Map()
@@ -30,7 +30,7 @@ const ctx = {
   logger: { info () {}, warn () {}, error () {} },
 }
 const plugin = path.join(import.meta.dirname, '..', 'bootstrap', 'fetch-plugin.mjs')
-apply(ctx, { pluginPath: plugin, pluginId: 'netdemo', pruneAfterDays: 0 })
+apply(ctx, { pluginPath: plugin, pluginId: 'netdemo', pruneAfterDays: 0, testMode: true })
 
 const waitFor = async (fn, ms = 5000) => {
   const start = Date.now()
@@ -58,4 +58,3 @@ for (const c of cleanups) c()
 server.close()
 console.log('\n' + passed + ' checks passed')
 setTimeout(() => { fs.rmSync(tmp, { recursive: true, force: true }); process.exit(process.exitCode ?? 0) }, 300)
-

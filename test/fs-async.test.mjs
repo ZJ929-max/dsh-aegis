@@ -12,7 +12,7 @@ const { apply } = await import('../bootstrap/index.js')
 const { loadPolicy, savePolicy, grant } = await import('../lib/policy.mjs')
 
 const policy = loadPolicy()
-grant(policy, 'fsdemo', { version: '1', hash: 'h', caps: ['fs.read'], scopes: { 'fs.read': tmp } })
+grant(policy, 'test:fs-plugin', { version: '1', hash: 'h', caps: ['fs.read'], scopes: { 'fs.read': tmp } })
 savePolicy(policy)
 
 const defs = new Map()
@@ -21,7 +21,7 @@ const ctx = {
   effect (fn) { fn() },
   logger: { info () {}, warn () {}, error () {} },
 }
-apply(ctx, { pluginPath: path.join(import.meta.dirname, '..', 'bootstrap', 'fs-plugin.mjs'), pluginId: 'fsdemo', pruneAfterDays: 0 })
+apply(ctx, { pluginPath: path.join(import.meta.dirname, '..', 'bootstrap', 'fs-plugin.mjs'), pluginId: 'fsdemo', pruneAfterDays: 0, testMode: true })
 
 const waitFor = async (fn, ms = 5000) => {
   const start = Date.now()
@@ -46,4 +46,3 @@ await check('未修改的 fs.promises.readFile 经 Broker 读文件', async () =
 
 console.log('\n' + passed + ' checks passed')
 setTimeout(() => { fs.rmSync(tmp, { recursive: true, force: true }); process.exit(process.exitCode ?? 0) }, 300)
-

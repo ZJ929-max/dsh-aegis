@@ -13,7 +13,7 @@ const ctx = {
   effect (fn) { fn() },
   logger: { info () {}, warn () {}, error () {} },
 }
-apply(ctx, { pluginPath: path.join(import.meta.dirname, '..', 'bootstrap', 'net-plugin.mjs'), pluginId: 'netdirect', pruneAfterDays: 0 })
+apply(ctx, { pluginPath: path.join(import.meta.dirname, '..', 'bootstrap', 'net-plugin.mjs'), pluginId: 'netdirect', pruneAfterDays: 0, testMode: true })
 
 const waitFor = async (fn, ms = 5000) => {
   const start = Date.now()
@@ -38,4 +38,3 @@ await check('Cell 内直接 net.connect 被 Node 权限拒绝', async () => {
 
 console.log('\n' + passed + ' checks passed')
 setTimeout(() => { fs.rmSync(tmp, { recursive: true, force: true }); process.exit(process.exitCode ?? 0) }, 300)
-

@@ -16,7 +16,7 @@ const ctx = {
   logger: { info () {}, warn () {}, error () {} },
 }
 const plugin = path.join(import.meta.dirname, '..', 'bootstrap', 'env-plugin.mjs')
-apply(ctx, { pluginPath: plugin, pluginId: 'envdemo', pruneAfterDays: 0 })
+apply(ctx, { pluginPath: plugin, pluginId: 'envdemo', pruneAfterDays: 0, testMode: true })
 
 const waitFor = async (fn, ms = 5000) => {
   const start = Date.now()
@@ -43,4 +43,3 @@ await check('Cell 环境不含宿主密钥', async () => {
 
 console.log('\n' + passed + ' checks passed')
 setTimeout(() => { fs.rmSync(tmp, { recursive: true, force: true }); process.exit(process.exitCode ?? 0) }, 300)
-

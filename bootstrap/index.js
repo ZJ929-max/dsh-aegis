@@ -11,7 +11,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { dshHome, loadPolicy, savePolicy, decide, audit, markUsed, prune } from '../lib/policy.mjs'
 import { createRequest, waitDecision } from '../lib/approvals.mjs'
+import { normalizeRequest } from '../lib/capabilities.mjs'
 import { ensureStateServer } from '../lib/state-server.mjs'
+import { contentHash } from '../lib/resolve.mjs'
+import { installGuard } from '../lib/guard.mjs'
 
 export const name = 'dsh-aegis-bootstrap'
 export const inject = ['tools']
@@ -46,13 +49,88 @@ function resolvePluginPath (value) {
   return null
 }
 
-function startCell (ctx, descriptor) {
+/**
+ * Walk up from a plugin file to the nearest package.json. Returns
+ * { dir, name, version }, { error } for a malformed package.json, or null
+ * when no package.json exists (an ad-hoc fixture, not an installable package).
+ */
+function packageIdentity (pluginPath) {
+  let dir = path.dirname(pluginPath)
+  for (;;) {
+    const file = path.join(dir, 'package.json')
+    if (fs.existsSync(file)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (typeof pkg.name !== 'string' || pkg.name.trim() === '') {
+          return { error: 'package.json has no name: ' + file }
+        }
+        return { dir, name: pkg.name, version: String(pkg.version ?? '') }
+      } catch (error) {
+        return { error: 'invalid package.json at ' + file + ': ' + error.message }
+      }
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) return null
+    dir = parent
+  }
+}
+
+/**
+ * C2 load gate for Cells. Identity is derived from the package (name), never
+ * from the descriptor string: policy must record decision=allow with the exact
+ * content hash and version of the package directory before we fork.
+ *
+ * testMode is a test-only escape hatch for in-repo fixtures without their own
+ * package identity. It must be passed explicitly (production default: false)
+ * and derives the id "test:<file basename>".
+ */
+function gateCell (descriptor, config) {
   const pluginPath = resolvePluginPath(descriptor.pluginPath)
-  if (!pluginPath) {
-    console.error('[aegis] cell skipped: plugin path not found: ' + String(descriptor.pluginPath))
+  if (!pluginPath) return { ok: false, pluginPath: null, pluginId: null, reason: 'plugin path not found: ' + String(descriptor.pluginPath) }
+
+  if (config.testMode === true) {
+    const basename = path.basename(pluginPath, path.extname(pluginPath))
+    const pluginId = 'test:' + basename
+    return { ok: true, pluginPath, pluginId, testMode: true, version: null, hash: null }
+  }
+
+  const pkg = packageIdentity(pluginPath)
+  if (!pkg) return { ok: false, pluginPath, pluginId: null, reason: 'no package.json (fixture requires config.testMode)' }
+  if (pkg.error) return { ok: false, pluginPath, pluginId: null, reason: pkg.error }
+  if (descriptor.pluginId !== undefined && String(descriptor.pluginId) !== pkg.name) {
+    return { ok: false, pluginPath, pluginId: pkg.name, packageName: pkg.name, version: pkg.version, reason: 'descriptor.pluginId does not match package name: ' + String(descriptor.pluginId) }
+  }
+
+  const hash = contentHash(pkg.dir)
+  const rec = loadPolicy().plugins[pkg.name]
+  if (!rec) return { ok: false, pluginPath, pluginId: pkg.name, packageName: pkg.name, version: pkg.version, hash, reason: 'no policy record' }
+  if (rec.decision !== 'allow') return { ok: false, pluginPath, pluginId: pkg.name, packageName: pkg.name, version: pkg.version, hash, reason: 'decision=' + String(rec.decision) }
+  if (String(rec.hash ?? '') !== hash) return { ok: false, pluginPath, pluginId: pkg.name, packageName: pkg.name, version: pkg.version, hash, expectedHash: rec.hash, reason: 'content hash mismatch' }
+  if (String(rec.version ?? '') !== pkg.version) return { ok: false, pluginPath, pluginId: pkg.name, packageName: pkg.name, version: pkg.version, hash, expectedVersion: rec.version, reason: 'version mismatch' }
+  return { ok: true, pluginPath, pluginId: pkg.name, packageName: pkg.name, version: pkg.version, hash }
+}
+
+function startCell (ctx, descriptor, config = {}) {
+  const gate = gateCell(descriptor, config)
+  if (!gate.ok) {
+    console.error('[aegis] cell refused: ' + gate.reason + ' ← ' + String(descriptor.pluginPath))
+    try {
+      audit({
+        event: 'cell-refused',
+        plugin: descriptor.pluginId ?? gate.packageName ?? null,
+        pluginId: gate.pluginId,
+        path: gate.pluginPath ?? String(descriptor.pluginPath ?? ''),
+        reason: gate.reason,
+        version: gate.version ?? null,
+        hash: gate.hash ?? null,
+        expectedVersion: gate.expectedVersion ?? null,
+        expectedHash: gate.expectedHash ?? null,
+      })
+    } catch {}
     return null
   }
-  const pluginId = String(descriptor.pluginId ?? descriptor.name ?? 'unknown')
+  const pluginPath = gate.pluginPath
+  const pluginId = gate.pluginId
   const selfTest = descriptor.selfTest === true
   const cellEntry = path.join(here, 'cell-host.mjs')
   const pluginDir = path.dirname(pluginPath)
@@ -80,10 +158,30 @@ function startCell (ctx, descriptor) {
   const tools = new Map()
   const pending = new Map()
   const sessionGrants = new Set()
+  const usage = []
+  let usageTimer = null
   let seq = 0
+
+  const flushUsage = () => {
+    if (usageTimer) { clearTimeout(usageTimer); usageTimer = null }
+    if (!usage.length) return
+    const batch = usage.splice(0, usage.length)
+    try {
+      const policy = loadPolicy()
+      for (const item of batch) markUsed(policy, pluginId, item.cap, item.scope)
+      savePolicy(policy)
+    } catch (error) {
+      console.error('[aegis] usage flush failed: ' + error.message)
+    }
+  }
+  const recordUsage = (cap, scope) => {
+    usage.push({ cap, scope })
+    if (!usageTimer) usageTimer = setTimeout(flushUsage, 250)
+  }
 
   const dispose = () => {
     active.delete(dispose)
+    flushUsage()
     try { child.kill() } catch {}
   }
   active.add(dispose)
@@ -139,30 +237,46 @@ function startCell (ctx, descriptor) {
     }
     if (msg.type === 'cap') {
       ;(async () => {
-        const key = pluginId + '|' + msg.cap + '|' + msg.scope
-        let decision = sessionGrants.has(key) ? 'allow' : decide(loadPolicy().plugins[pluginId], msg.cap, msg.scope)
+        const normalized = normalizeRequest({ cap: msg.cap, scope: msg.scope, reason: msg.reason })
+        if (!normalized) {
+          child.send({ type: 'cap-result', id: msg.id, ok: false, code: 'EACCES_PERMISSION', error: 'unknown capability: ' + String(msg.cap) })
+          return
+        }
+        const cap = normalized.cap
+        const scope = normalized.scope
+        if (String(scope).length > 4096) {
+          child.send({ type: 'cap-result', id: msg.id, ok: false, code: 'EACCES_PERMISSION', error: 'scope too long' })
+          return
+        }
+        const payloadSize = String(msg.payload?.data ?? msg.payload?.body ?? '').length
+        if (payloadSize > 5 * 1024 * 1024) {
+          child.send({ type: 'cap-result', id: msg.id, ok: false, code: 'EACCES_PERMISSION', error: 'payload too large' })
+          return
+        }
+        const key = JSON.stringify([pluginId, cap, scope])
+        let decision = sessionGrants.has(key) ? 'allow' : decide(loadPolicy().plugins[pluginId], cap, scope)
         if (decision === 'prompt') {
-          const req = createRequest({ plugin: pluginId, cap: msg.cap, scope: msg.scope, reason: msg.reason })
+          const req = createRequest({ plugin: pluginId, cap, scope, reason: normalized.reason, version: gate.version ?? null, hash: gate.hash ?? null })
           const d = await waitDecision(req.id, 60000)
           decision = d.allow ? 'allow' : 'deny'
-          audit({ event: 'permission-decision', id: req.id, plugin: pluginId, cap: msg.cap, scope: msg.scope, decision, lifetime: d.lifetime, timedOut: Boolean(d.timedOut) })
+          audit({ event: 'permission-decision', id: req.id, plugin: pluginId, cap, scope, decision, lifetime: d.lifetime, timedOut: Boolean(d.timedOut) })
           if (d.allow && d.lifetime === 'session') sessionGrants.add(key)
         }
-        if (decision === 'allow' && (msg.cap === 'fs.read' || msg.cap === 'fs.write' || msg.cap === 'net')) {
+        if (decision === 'allow' && (cap === 'fs.read' || cap === 'fs.write' || cap === 'net')) {
           try {
             let value
-            if (msg.cap === 'fs.read') {
-              value = fs.readFileSync(msg.scope, 'utf8')
-            } else if (msg.cap === 'fs.write') {
-              fs.writeFileSync(msg.scope, String(msg.payload?.data ?? ''), 'utf8')
-              value = { bytes: String(msg.payload?.data ?? '').length }
+            if (cap === 'fs.read') {
+              value = fs.readFileSync(scope, 'utf8')
+            } else if (cap === 'fs.write') {
+              const data = String(msg.payload?.data ?? '')
+              fs.writeFileSync(scope, data, 'utf8')
+              value = { bytes: data.length }
             } else {
               const p = msg.payload ?? {}
-              const res = await fetch(msg.scope, { method: p.method ?? 'GET', headers: p.headers, body: p.body ?? undefined })
+              const res = await fetch(scope, { method: p.method ?? 'GET', headers: p.headers, body: p.body ?? undefined })
               value = { status: res.status, headers: Object.fromEntries(res.headers), body: await res.text() }
             }
-            const policy = loadPolicy()
-            if (markUsed(policy, pluginId, msg.cap, msg.scope)) savePolicy(policy)
+            recordUsage(cap, scope)
             child.send({ type: 'cap-result', id: msg.id, ok: true, value })
           } catch (e) {
             child.send({ type: 'cap-result', id: msg.id, ok: false, code: e.code, error: e.message })
@@ -182,7 +296,8 @@ function startCell (ctx, descriptor) {
 export function apply (ctx, config = {}) {
   const cells = resolveCells(config)
   console.log('[aegis] bootstrap loaded (' + cells.length + ' cell(s))')
-  try { ensureStateServer() } catch (error) { console.error('[aegis] state server: ' + error.message) }
+  let stateHandle = null
+  try { stateHandle = ensureStateServer() } catch (error) { console.error('[aegis] state server: ' + error.message) }
 
   const pruneAfterDays = Number(config.pruneAfterDays ?? 30)
   if (Number.isFinite(pruneAfterDays) && pruneAfterDays > 0) {
@@ -195,12 +310,18 @@ export function apply (ctx, config = {}) {
     }
   }
 
+  const guardDispose = installGuard(ctx)
+
   const disposers = []
   for (const cell of cells) {
-    const dispose = startCell(ctx, cell)
+    const dispose = startCell(ctx, cell, config)
     if (dispose) disposers.push(dispose)
   }
   if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => { for (const dispose of disposers) { try { dispose() } catch {} } })
+    ctx.effect(() => () => {
+      for (const dispose of disposers) { try { dispose() } catch {} }
+      try { guardDispose?.() } catch {}
+      try { stateHandle?.close?.() } catch {}
+    })
   }
 }
