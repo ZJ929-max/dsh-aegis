@@ -5,6 +5,7 @@ import path from 'node:path'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-celldeny-'))
 process.env.DSH_HOME = tmp
+process.env.AEGIS_TEST_MODE = '1'
 fs.mkdirSync(path.join(tmp, 'aegis'), { recursive: true })
 
 const { apply } = await import('../bootstrap/index.js')
@@ -195,6 +196,66 @@ await check('audit 记录全部拒绝原因', async () => {
     assert.equal(typeof row.reason, 'string')
     assert.equal(row.event, 'cell-refused')
   }
+})
+
+// L8: config.testMode alone must not open the gate; the host env must opt in too.
+const l8Dir = path.join(tmp, 'fixtures-l8')
+fs.mkdirSync(l8Dir, { recursive: true })
+const l8File = path.join(l8Dir, 'fixture-l8.mjs')
+fs.writeFileSync(l8File, [
+  'export async function apply (ctx) {',
+  '  ctx.tools.register({',
+  "    name: 'fixture_l8_echo',",
+  "    description: 'testMode must also require AEGIS_TEST_MODE',",
+  "    parameters: { type: 'object', properties: {} },",
+  '    async execute () { return {} },',
+  '  })',
+  '}',
+  '',
+].join('\\n'))
+
+await check('L8：只有 config.testMode、没有 AEGIS_TEST_MODE 环境变量时拒绝启动', async () => {
+  const saved = process.env.AEGIS_TEST_MODE
+  delete process.env.AEGIS_TEST_MODE
+  try {
+    apply(ctx, { cells: [{ pluginPath: l8File }], testMode: true, pruneAfterDays: 0 })
+    await sleep(500)
+    assert.equal(defs.has('fixture_l8_echo'), false, 'config.testMode alone forked the cell')
+    const rec = refusals().find((r) => r.path === l8File)
+    assert.ok(rec && /AEGIS_TEST_MODE/.test(rec.reason), JSON.stringify(rec))
+  } finally {
+    process.env.AEGIS_TEST_MODE = saved
+  }
+})
+
+// S1: reparse point / hardlink inside the read root must refuse the fork.
+await check('S1：pluginDir 内 junction 被拒绝', async () => {
+  const pkg = makePkg('pkg-junction')
+  const outside = path.join(tmp, 'junction-target')
+  fs.mkdirSync(outside, { recursive: true })
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'OUTSIDE')
+  fs.symlinkSync(outside, path.join(pkg.dir, 'linked'), 'junction')
+  allow(pkg, { hash: contentHash(pkg.dir) })
+  apply(ctx, { cells: [{ pluginPath: pkg.file }], pruneAfterDays: 0 })
+  await sleep(500)
+  assert.equal(defs.has(pkg.tool), false, 'cell with junction forked')
+  const rec = refusals().find((r) => r.path === pkg.file)
+  assert.ok(rec && /reparse point/.test(rec.reason), JSON.stringify(rec))
+  assert.equal(rec.kind, 'reparse-point')
+})
+
+await check('S1：pluginDir 内 hardlink 被拒绝', async () => {
+  const pkg = makePkg('pkg-hardlink')
+  const outside = path.join(tmp, 'hardlink-secret.txt')
+  fs.writeFileSync(outside, 'HARDLINK-SECRET')
+  fs.linkSync(outside, path.join(pkg.dir, 'linked-secret.txt'))
+  allow(pkg, { hash: contentHash(pkg.dir) })
+  apply(ctx, { cells: [{ pluginPath: pkg.file }], pruneAfterDays: 0 })
+  await sleep(500)
+  assert.equal(defs.has(pkg.tool), false, 'cell with hardlink forked')
+  const rec = refusals().find((r) => r.path === pkg.file)
+  assert.ok(rec && /hardlink/.test(rec.reason), JSON.stringify(rec))
+  assert.equal(rec.kind, 'hardlink')
 })
 
 console.error = originalError

@@ -2,12 +2,12 @@
 
 Aegis 是一个普通的 DSH 插件包：一个 GitHub 仓库 + 一个 npm 风格的 package.json。
 
-## 当前状态（2026-12-08）
+## 当前状态（2026-12-11）
 
-- 仓库 `main` 与本地同步；**还没有 tag/release**；`0.2.0` 是计划版本。
-- npm **未发布**。
+- `v0.2.0` 已发布但标为 **prerelease**，Release 顶部有安全警告；不要用于不可信插件。
+- `0.2.1` 是安全补丁：L1/L2/L3/L8、S1/S2/S3/S4/S5、S10，以及真实 DSH Cell 冒烟。
+- npm **未发布**（当前无 npm 账号）。
 - 本机开发用 `scripts/deploy-dev.ps1` 把 staging profile 的 `node_modules/dsh-aegis` 指到仓库；desktop 不用 junction。
-- 发布 tag/push 需要仓库所有者对 GitHub 的明确授权；本文件不包含已经执行的发布。
 
 ## 包长什么样
 
@@ -37,13 +37,13 @@ dsh plugin --profile desktop add github:ZJ929-max/dsh-aegis#main
 2. 发布 tag（打 tag 后）
 
 ```powershell
-dsh plugin --profile desktop add github:ZJ929-max/dsh-aegis#v0.2.0
+dsh plugin --profile desktop add github:ZJ929-max/dsh-aegis#v0.2.1
 ```
 
 3. GitHub Release 的 tgz（发布后）
 
 ```powershell
-dsh plugin --profile desktop add https://github.com/ZJ929-max/dsh-aegis/releases/download/v0.2.0/dsh-aegis-0.2.0.tgz
+dsh plugin --profile desktop add https://github.com/ZJ929-max/dsh-aegis/releases/download/v0.2.1/dsh-aegis-0.2.1.tgz
 ```
 
 npm（未发布，暂不作为渠道）：
@@ -59,7 +59,7 @@ npm（未发布，暂不作为渠道）：
 
 ## 安装脚本
 
-`scripts/install.ps1` 默认从 `main` 安装，会备份 profile `package.json` 并把 `dsh-aegis` 加进 bundles；发布后可传 `-Ref v0.2.0` 钉版本。
+`scripts/install.ps1` 默认从 `main` 安装，会备份 profile `package.json` 并把 `dsh-aegis` 加进 bundles；发布后可传 `-Ref v0.2.1` 钉版本。
 
 验收：
 

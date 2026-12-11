@@ -5,6 +5,7 @@ import path from 'node:path'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-net-'))
 process.env.DSH_HOME = tmp
+process.env.AEGIS_TEST_MODE = '1'
 
 const { apply } = await import('../bootstrap/index.js')
 const defs = new Map()

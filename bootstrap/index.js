@@ -11,10 +11,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { dshHome, loadPolicy, savePolicy, decide, audit, markUsed, prune } from '../lib/policy.mjs'
 import { createRequest, waitDecision } from '../lib/approvals.mjs'
-import { normalizeRequest } from '../lib/capabilities.mjs'
+import { normalizeRequest, scopeMatches, canonicalPath } from '../lib/capabilities.mjs'
 import { ensureStateServer } from '../lib/state-server.mjs'
 import { contentHash } from '../lib/resolve.mjs'
 import { installGuard } from '../lib/guard.mjs'
+import { fetchWithScope } from '../lib/net-fetch.mjs'
 
 export const name = 'dsh-aegis-bootstrap'
 export const inject = ['tools']
@@ -50,6 +51,32 @@ function resolvePluginPath (value) {
 }
 
 /**
+ * S1: refuse a Cell whose read root contains reparse points (junction/symlink)
+ * or hardlinked files. Node's --allow-fs-read resolves through both, so the
+ * directory-scoped read promise only holds if the tree has neither.
+ * Fail closed: unreadable entries and oversized trees are also refusals.
+ */
+const MAX_SCAN_ENTRIES = 50000
+function scanPluginDir (dir) {
+  const stack = [dir]
+  let entries = 0
+  while (stack.length > 0) {
+    const current = stack.pop()
+    let stat
+    try { stat = fs.lstatSync(current) } catch (error) { return { ok: false, reason: 'cannot stat ' + current + ': ' + (error.code ?? error.message) } }
+    if (stat.isSymbolicLink()) return { ok: false, kind: 'reparse-point', path: current, reason: 'reparse point in plugin dir: ' + current }
+    if (stat.isFile() && stat.nlink > 1) return { ok: false, kind: 'hardlink', path: current, reason: 'hardlink in plugin dir: ' + current + ' (nlink=' + stat.nlink + ')' }
+    if (!stat.isDirectory()) continue
+    let names
+    try { names = fs.readdirSync(current) } catch (error) { return { ok: false, reason: 'cannot read ' + current + ': ' + (error.code ?? error.message) } }
+    entries += names.length
+    if (entries > MAX_SCAN_ENTRIES) return { ok: false, reason: 'plugin dir scan exceeded ' + MAX_SCAN_ENTRIES + ' entries' }
+    for (const name of names) stack.push(path.join(current, name))
+  }
+  return { ok: true, entries }
+}
+
+/**
  * Walk up from a plugin file to the nearest package.json. Returns
  * { dir, name, version }, { error } for a malformed package.json, or null
  * when no package.json exists (an ad-hoc fixture, not an installable package).
@@ -82,13 +109,17 @@ function packageIdentity (pluginPath) {
  *
  * testMode is a test-only escape hatch for in-repo fixtures without their own
  * package identity. It must be passed explicitly (production default: false)
- * and derives the id "test:<file basename>".
+ * AND the host process must set AEGIS_TEST_MODE=1, so a profile config alone
+ * cannot open the Cell gate. The id is "test:<file basename>".
  */
 function gateCell (descriptor, config) {
   const pluginPath = resolvePluginPath(descriptor.pluginPath)
   if (!pluginPath) return { ok: false, pluginPath: null, pluginId: null, reason: 'plugin path not found: ' + String(descriptor.pluginPath) }
 
   if (config.testMode === true) {
+    if (process.env.AEGIS_TEST_MODE !== '1') {
+      return { ok: false, pluginPath, pluginId: null, reason: 'testMode requires env AEGIS_TEST_MODE=1 (refusing config-only bypass)' }
+    }
     const basename = path.basename(pluginPath, path.extname(pluginPath))
     const pluginId = 'test:' + basename
     return { ok: true, pluginPath, pluginId, testMode: true, version: null, hash: null }
@@ -134,6 +165,24 @@ function startCell (ctx, descriptor, config = {}) {
   const selfTest = descriptor.selfTest === true
   const cellEntry = path.join(here, 'cell-host.mjs')
   const pluginDir = path.dirname(pluginPath)
+  const scan = scanPluginDir(pluginDir)
+  if (!scan.ok) {
+    console.error('[aegis] cell refused: ' + scan.reason + ' ← ' + pluginPath)
+    try {
+      audit({
+        event: 'cell-refused',
+        plugin: gate.packageName ?? descriptor.pluginId ?? null,
+        pluginId,
+        path: pluginPath,
+        reason: scan.reason,
+        kind: scan.kind ?? null,
+        offendingPath: scan.path ?? null,
+        version: gate.version ?? null,
+        hash: gate.hash ?? null,
+      })
+    } catch {}
+    return null
+  }
   const allow = [here, pluginDir]
   try { allow.push(fs.realpathSync(pluginDir)) } catch {}
   for (const extra of descriptor.extraRead ?? []) {
@@ -157,7 +206,7 @@ function startCell (ctx, descriptor, config = {}) {
 
   const tools = new Map()
   const pending = new Map()
-  const sessionGrants = new Set()
+  const sessionGrants = new Map()
   const usage = []
   let usageTimer = null
   let seq = 0
@@ -243,7 +292,12 @@ function startCell (ctx, descriptor, config = {}) {
           return
         }
         const cap = normalized.cap
-        const scope = normalized.scope
+        // S4: fs requests are authorized and executed on the same canonical
+        // path. The raw string is only kept so execution can re-resolve it and
+        // reject a reparse point that appeared during the approval window.
+        const fsCap = cap === 'fs.read' || cap === 'fs.write'
+        const rawScope = normalized.scope
+        const scope = fsCap ? canonicalPath(rawScope) : rawScope
         if (String(scope).length > 4096) {
           child.send({ type: 'cap-result', id: msg.id, ok: false, code: 'EACCES_PERMISSION', error: 'scope too long' })
           return
@@ -254,27 +308,47 @@ function startCell (ctx, descriptor, config = {}) {
           return
         }
         const key = JSON.stringify([pluginId, cap, scope])
-        let decision = sessionGrants.has(key) ? 'allow' : decide(loadPolicy().plugins[pluginId], cap, scope)
+        const policy = loadPolicy()
+        let decision
+        let grantedScope = scope
+        if (sessionGrants.has(key)) {
+          decision = 'allow'
+          grantedScope = sessionGrants.get(key)
+        } else {
+          const rec = policy.plugins[pluginId]
+          const hit = (rec?.grants ?? []).find((g) => g.cap === cap && scopeMatches(g.scope, scope, cap))
+          if (hit) grantedScope = hit.scope
+          decision = decide(rec, cap, scope)
+        }
         if (decision === 'prompt') {
           const req = createRequest({ plugin: pluginId, cap, scope, reason: normalized.reason, version: gate.version ?? null, hash: gate.hash ?? null })
           const d = await waitDecision(req.id, 60000)
           decision = d.allow ? 'allow' : 'deny'
           audit({ event: 'permission-decision', id: req.id, plugin: pluginId, cap, scope, decision, lifetime: d.lifetime, timedOut: Boolean(d.timedOut) })
-          if (d.allow && d.lifetime === 'session') sessionGrants.add(key)
+          if (d.allow && d.lifetime === 'session') sessionGrants.set(key, scope)
         }
         if (decision === 'allow' && (cap === 'fs.read' || cap === 'fs.write' || cap === 'net')) {
           try {
             let value
-            if (cap === 'fs.read') {
-              value = fs.readFileSync(scope, 'utf8')
-            } else if (cap === 'fs.write') {
-              const data = String(msg.payload?.data ?? '')
-              fs.writeFileSync(scope, data, 'utf8')
-              value = { bytes: data.length }
+            if (fsCap) {
+              const current = canonicalPath(rawScope)
+              if (current !== scope) {
+                audit({ event: 'path-changed', plugin: pluginId, cap, requested: rawScope, approved: scope, current })
+                const error = new Error('path changed after approval')
+                error.code = 'EACCES_PERMISSION'
+                throw error
+              }
+              if (cap === 'fs.read') {
+                value = fs.readFileSync(current, 'utf8')
+              } else {
+                const data = String(msg.payload?.data ?? '')
+                fs.writeFileSync(current, data, 'utf8')
+                value = { bytes: data.length }
+              }
             } else {
               const p = msg.payload ?? {}
-              const res = await fetch(scope, { method: p.method ?? 'GET', headers: p.headers, body: p.body ?? undefined })
-              value = { status: res.status, headers: Object.fromEntries(res.headers), body: await res.text() }
+              const res = await fetchWithScope(scope, { scope: grantedScope, method: p.method ?? 'GET', headers: p.headers, body: p.body ?? undefined })
+              value = { status: res.status, headers: res.headers, body: res.body, finalUrl: res.finalUrl }
             }
             recordUsage(cap, scope)
             child.send({ type: 'cap-result', id: msg.id, ok: true, value })
@@ -314,7 +388,8 @@ export function apply (ctx, config = {}) {
 
   const disposers = []
   for (const cell of cells) {
-    const dispose = startCell(ctx, cell, config)
+    const cellConfig = cell.testMode === true ? { ...config, testMode: true } : config
+    const dispose = startCell(ctx, cell, cellConfig)
     if (dispose) disposers.push(dispose)
   }
   if (typeof ctx.effect === 'function') {

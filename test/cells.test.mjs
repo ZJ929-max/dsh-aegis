@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-cells-'))
 process.env.DSH_HOME = tmp
+process.env.AEGIS_TEST_MODE = '1'
 const aegisDir = path.join(tmp, 'aegis')
 fs.mkdirSync(aegisDir, { recursive: true })
 const here = path.dirname(fileURLToPath(import.meta.url))

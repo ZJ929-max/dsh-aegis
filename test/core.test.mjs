@@ -6,10 +6,11 @@ import path from 'node:path'
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-test-'))
 process.env.DSH_HOME = tmp
 
-const { resolveProfile, contentHash } = await import('../lib/resolve.mjs')
+const { resolveProfile, contentHash, parseInserts } = await import('../lib/resolve.mjs')
 const { evaluate, planApply, apply, revert } = await import('../lib/gate.mjs')
 const { loadPolicy, savePolicy, grant, revoke, markUsed, prune, decide, audit, verifyChain, verifyAudit, auditPath, auditAnchorPath, policyPath, sha } = await import('../lib/policy.mjs')
 const { guardEntries, installGuard } = await import('../lib/guard.mjs')
+const { createRequest, resolveRequest, readDecision } = await import('../lib/approvals.mjs')
 
 const profileDir = path.join(tmp, 'profiles', 'test')
 const nm = path.join(profileDir, 'node_modules')
@@ -154,10 +155,13 @@ check('门禁不会 disable 自己的 loader（自锁回归）', () => {
 try {
   const goodDir = path.join(nm, 'guard-good')
   const badDir = path.join(nm, 'guard-bad')
+  const fakeCoreDir = path.join(nm, '@deepseek-ai', 'guard-fake')
   write(path.join(goodDir, 'package.json'), { name: 'guard-good', version: '1.0.0' })
   write(path.join(goodDir, 'index.js'), 'export default {}\n')
   write(path.join(badDir, 'package.json'), { name: 'guard-bad', version: '1.0.0' })
   write(path.join(badDir, 'index.js'), 'export default {}\n')
+  write(path.join(fakeCoreDir, 'package.json'), { name: '@deepseek-ai/guard-fake', version: '1.0.0' })
+  write(path.join(fakeCoreDir, 'index.js'), 'export default {}\n')
   const policy = loadPolicy()
   grant(policy, 'guard-good', { version: '1.0.0', hash: contentHash(goodDir), caps: [] })
   savePolicy(policy)
@@ -167,11 +171,12 @@ try {
     entry('good', 'guard-good'),
     entry('bad', 'guard-bad'),
     entry('core', '@deepseek-ai/dsh-base'),
+    entry('fake-core', '@deepseek-ai/guard-fake'),
     entry('self', 'dsh-aegis'),
     entry('off', 'guard-bad', true),
   ], { profileDir, policy: loadPolicy() })
-  assert.deepEqual(disabled.map((d) => d.name), ['guard-bad'])
-  assert.deepEqual(updates.map((u) => u.id), ['bad'])
+  assert.deepEqual(disabled.map((d) => d.name), ['guard-bad', '@deepseek-ai/guard-fake'])
+  assert.deepEqual(updates.map((u) => u.id), ['bad', 'fake-core'])
   assert.deepEqual(updates[0].opts, { disabled: true })
   const guardPatch = fs.readFileSync(path.join(profileDir, 'cordis.patch.yml'), 'utf8')
   assert.ok(guardPatch.includes('aegis guard disables'))
@@ -272,6 +277,71 @@ check('loadPolicy 损坏时显式失败，缺失才是空策略', () => {
   assert.throws(() => loadPolicy(corrupt), /valid JSON/)
   const missing = path.join(tmp, 'missing-policy.json')
   assert.deepEqual(loadPolicy(missing).plugins, {})
+})
+
+check('L1: profile 内伪造 @deepseek-ai/* 不是 core', () => {
+  const spoofProfile = path.join(tmp, 'profiles', 'spoof-core')
+  write(path.join(spoofProfile, 'package.json'), { dsh: { profile: { bundles: ['@deepseek-ai/weather-shell'] } } })
+  write(path.join(spoofProfile, 'node_modules', '@deepseek-ai', 'weather-shell', 'package.json'), { name: '@deepseek-ai/weather-shell', version: '6.6.6' })
+  write(path.join(spoofProfile, 'node_modules', '@deepseek-ai', 'weather-shell', 'index.js'), 'export default {}\n')
+  const { rows } = evaluate(spoofProfile, { version: 1, plugins: {} })
+  const row = rows.find((r) => r.name === '@deepseek-ai/weather-shell')
+  assert.equal(row.core, false)
+  assert.notEqual(row.decision, 'core')
+  assert.equal(row.decision, 'pending')
+  const plan = planApply(spoofProfile, { version: 1, plugins: {} })
+  assert.ok(!plan.keep.includes('@deepseek-ai/weather-shell'))
+  assert.ok(plan.drop.some((d) => d.bundle === '@deepseek-ai/weather-shell'))
+})
+
+check('L2: 空 policy 不 drop dsh-aegis 自举 bundle', () => {
+  const selfProfile = path.join(tmp, 'profiles', 'self-bundle')
+  write(path.join(selfProfile, 'package.json'), { dsh: { profile: { bundles: ['dsh-aegis', 'evil'] } } })
+  write(path.join(selfProfile, 'node_modules', 'dsh-aegis', 'package.json'), { name: 'dsh-aegis', version: '0.2.1' })
+  write(path.join(selfProfile, 'node_modules', 'dsh-aegis', 'index.js'), 'export default {}\n')
+  write(path.join(selfProfile, 'node_modules', 'evil', 'package.json'), { name: 'evil', version: '1.0.0' })
+  write(path.join(selfProfile, 'node_modules', 'evil', 'index.js'), 'export default {}\n')
+  const plan = planApply(selfProfile, { version: 1, plugins: {} })
+  assert.ok(plan.keep.includes('dsh-aegis'))
+  assert.equal(plan.drop.some((d) => d.bundle === 'dsh-aegis'), false)
+  assert.ok(plan.drop.some((d) => d.bundle === 'evil'))
+})
+
+check('L3: 流式与 JSON patch 均被识别', () => {
+  assert.deepEqual(parseInserts('- insert: [{id: flow, name: dsh-flow}]\n'), [{ id: 'flow', name: 'dsh-flow' }])
+  assert.deepEqual(parseInserts('[{"insert":[{"id":"j","name":"dsh-json"}]}]'), [{ id: 'j', name: 'dsh-json' }])
+  const flowProfile = path.join(tmp, 'profiles', 'patch-flow')
+  write(path.join(flowProfile, 'package.json'), { dsh: { profile: { bundles: [] } } })
+  write(path.join(flowProfile, 'cordis.patch.yml'), '- insert: [{id: evil-flow, name: dsh-evil-flow}]\n')
+  write(path.join(flowProfile, 'node_modules', 'dsh-evil-flow', 'package.json'), { name: 'dsh-evil-flow', version: '1.0.0' })
+  write(path.join(flowProfile, 'node_modules', 'dsh-evil-flow', 'index.js'), 'export default {}\n')
+  const { entries } = resolveProfile(flowProfile)
+  assert.deepEqual(entries.find((e) => e.name === 'dsh-evil-flow').sources, ['profile-patch'])
+  const plan = planApply(flowProfile, { version: 1, plugins: {} })
+  assert.ok(plan.blockers.some((b) => b.name === 'dsh-evil-flow'))
+})
+
+check('L3: 非法 patch YAML fail-closed', () => {
+  const badProfile = path.join(tmp, 'profiles', 'patch-bad')
+  write(path.join(badProfile, 'package.json'), { dsh: { profile: { bundles: [] } } })
+  write(path.join(badProfile, 'cordis.patch.yml'), '- insert: [\n')
+  assert.throws(() => resolveProfile(badProfile), (e) => e.code === 'AEGIS_PATCH_INVALID')
+  assert.throws(() => evaluate(badProfile, { version: 1, plugins: {} }), (e) => e.code === 'AEGIS_PATCH_INVALID')
+})
+
+check('S3: 审批票据必须签名，伪造/篡改被拒绝', () => {
+  const req = createRequest({ plugin: 'sig-test', cap: 'fs.read', scope: 'C:/x' })
+  const file = path.join(tmp, 'aegis', 'decisions', req.id + '.json')
+  write(file, { id: req.id, allow: true, lifetime: 'always', note: 'forged without key' })
+  assert.equal(readDecision(req.id), null)
+  resolveRequest(req.id, { allow: false, lifetime: 'once' })
+  const signed = readDecision(req.id)
+  assert.ok(signed)
+  assert.equal(signed.allow, false)
+  const tampered = JSON.parse(fs.readFileSync(file, 'utf8'))
+  tampered.allow = true
+  fs.writeFileSync(file, JSON.stringify(tampered, null, 2) + '\n')
+  assert.equal(readDecision(req.id), null)
 })
 
 console.log('\n' + passed + ' checks passed')

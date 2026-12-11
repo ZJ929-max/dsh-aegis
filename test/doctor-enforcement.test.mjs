@@ -62,5 +62,13 @@ check('patch 显式 disable 时 INACTIVE 且给出层名', () => {
   assert.ok(out.enforcement.reasons.some((r) => r.includes('disabled by profile')))
 })
 
+fs.rmSync(path.join(nm, 'dsh-aegis'), { recursive: true, force: true })
+
+check('包目录缺失时伪造 runtime 不能 ACTIVE', () => {
+  const out = doctor('probe')
+  assert.equal(out.enforcement.status, 'INACTIVE')
+  assert.ok(out.enforcement.reasons.some((r) => r.includes('no dsh-aegis entry')))
+})
+
 console.log('\n' + passed + ' checks passed')
 fs.rmSync(tmp, { recursive: true, force: true })

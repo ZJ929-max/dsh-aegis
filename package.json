@@ -1,6 +1,6 @@
 {
   "name": "dsh-aegis",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": false,
   "type": "module",
   "description": "DSH plugin permission model: load gate + permissioned Native Cell + dynamic approvals. 权限审批页: http://127.0.0.1:47812/（token 见 DSH 日志或 ~/.dsh/aegis/runtime/）",
@@ -23,5 +23,8 @@
   },
   "homepage": "https://github.com/ZJ929-max/dsh-aegis#readme",
   "engines": { "node": ">=22" },
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "yaml": "^2.9.1"
+  }
 }

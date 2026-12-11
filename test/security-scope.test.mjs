@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-const { scopeMatches, normalizeRequest } = await import('../lib/capabilities.mjs')
+const { scopeMatches, normalizeRequest, canonicalPath } = await import('../lib/capabilities.mjs')
 const { decide, markUsed } = await import('../lib/policy.mjs')
 const { contentHash, walkCode } = await import('../lib/resolve.mjs')
 
@@ -131,6 +131,51 @@ try {
     assert.ok(names.includes('index.mjs'))
     assert.ok(!names.includes('package.json'))
     assert.ok(!names.includes('payload.exe'))
+  })
+
+  const covered = path.join(tmp, 'hash-covered')
+  fs.mkdirSync(covered, { recursive: true })
+  fs.writeFileSync(path.join(covered, 'package.json'), JSON.stringify({ name: 'hash-covered', main: './index.mjs' }))
+  fs.writeFileSync(path.join(covered, 'index.mjs'), 'export default 1\n')
+  const coveredBase = contentHash(covered)
+  check('S5: 新增 test/ 文件改变哈希', () => {
+    fs.mkdirSync(path.join(covered, 'test'), { recursive: true })
+    fs.writeFileSync(path.join(covered, 'test', 'extra.mjs'), 'export default 2\n')
+    const next = contentHash(covered)
+    assert.notEqual(next, coveredBase)
+  })
+  check('S5: 新增 docs/ 文件改变哈希', () => {
+    const before = contentHash(covered)
+    fs.mkdirSync(path.join(covered, 'docs'), { recursive: true })
+    fs.writeFileSync(path.join(covered, 'docs', 'run.mjs'), 'export default 3\n')
+    const next = contentHash(covered)
+    assert.notEqual(next, before)
+  })
+
+  const target = path.join(tmp, 'hash-target')
+  const linkedPkg = path.join(tmp, 'hash-linked')
+  fs.mkdirSync(target, { recursive: true })
+  fs.mkdirSync(linkedPkg, { recursive: true })
+  fs.writeFileSync(path.join(target, 'payload.js'), 'export default 1\n')
+  fs.writeFileSync(path.join(linkedPkg, 'package.json'), JSON.stringify({ name: 'hash-linked', main: './index.mjs' }))
+  fs.writeFileSync(path.join(linkedPkg, 'index.mjs'), 'export default 1\n')
+  let junction = false
+  try { fs.symlinkSync(target, path.join(linkedPkg, 'target-link'), 'junction'); junction = true } catch {}
+  if (!junction) { try { fs.symlinkSync(target, path.join(linkedPkg, 'target-link'), 'dir'); junction = true } catch {} }
+  if (junction) {
+    check('S5: junction 目标内容变化改变哈希', () => {
+      const before = contentHash(linkedPkg)
+      fs.writeFileSync(path.join(target, 'payload.js'), 'export default 2\n')
+      const next = contentHash(linkedPkg)
+      assert.notEqual(next, before)
+    })
+  } else {
+    skip('S5: junction 目标内容变化改变哈希', '当前环境不允许创建目录链接')
+  }
+
+  check('canonicalPath 已导出且折叠 ..', () => {
+    assert.equal(typeof canonicalPath, 'function')
+    assert.equal(canonicalPath(path.join(root, '..', 'root', 'a.txt')).toLowerCase(), fs.realpathSync.native(inside).toLowerCase())
   })
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true })

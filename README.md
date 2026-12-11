@@ -14,7 +14,7 @@ dsh --profile aegis-stage --no-open --port 0
 发布后的安装命令：
 
 ```powershell
-dsh plugin --profile desktop add github:ZJ929-max/dsh-aegis#v0.2.0
+dsh plugin --profile desktop add github:ZJ929-max/dsh-aegis#v0.2.1
 ```
 
 然后确保 profile 的 `dsh.profile.bundles` 含 `dsh-aegis`，或 profile patch 里插入 `aegis-bootstrap`（见 `docs/ARCHITECTURE.md`）。重启 DSH。
@@ -33,7 +33,7 @@ aegis external backends
 - `lib/`：能力表、策略库、审计链、profile 解析、加载门、审批队列/UI。
 - `bootstrap/`：DSH 侧 Broker + 零权限 Cell host + 测试用插件。
 - `bin/aegis.mjs`：CLI。
-- `test/`：16 个测试文件（93 项），含 scope 逃逸、Cell 启动门、state server 鉴权、网络封禁。
+- `test/`：17 个测试文件（119 项），含 scope 逃逸、Cell 启动门、state server 鉴权、网络封禁。
 - `cordis.patch.yml`：bundle 插入 `dsh-aegis/plugin`。
 - `locale/` + `docs/DETAIL.md`：Plugins 详情页用的插件说明（页内不提供批准按钮）。
 
@@ -60,7 +60,7 @@ DSH 内加载时，token 在 `[aegis] state server token: ...` 日志行，或 `
 ## 开发
 
 ```powershell
-npm test                        # 16 个测试文件顺序执行
+npm test                        # 17 个测试文件顺序执行
 node scripts/deploy-dev.ps1 -Profile aegis-stage -Check
 node scripts/verify-install.mjs --profile aegis-stage
 ```

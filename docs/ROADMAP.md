@@ -90,7 +90,7 @@
 **验收**：上述测试全绿；30 项旧测试不回归；Cell 无 `allow` 时进程不存在；一次 fs.read 授权无法读授权根之外的文件；无 token 的 `/state` 返回 401。
 **回滚**：按文件 revert；不涉及 desktop。
 
-**M1 进展（2026-12-08）**：C1 realpath/`path.relative` + URL scope 已落；C2 Cell 启动门已落（真实 staging 上未批准的 bili Cell 输出 `cell refused: no policy record`，无 fork）；C3 state server 全部端点 token 化（真实 staging：无 token `/`、`/state` 均 401，带 token `/state` 200、`/` 302）；C4 网络封禁补 tls/dgram/http2/dns.promises/WebSocket/`net.Socket.prototype.connect`。16 个测试文件 93 项全绿。
+**M1 进展（2026-12-08）**：C1 realpath/`path.relative` + URL scope 已落；C2 Cell 启动门已落（真实 staging 上未批准的 bili Cell 输出 `cell refused: no policy record`，无 fork）；C3 state server 全部端点 token 化（真实 staging：无 token `/`、`/state` 均 401，带 token `/state` 200、`/` 302）；C4 网络封禁补 tls/dgram/http2/dns.promises/WebSocket/`net.Socket.prototype.connect`。17 个测试文件 119 项全绿。
 
 **M1 残余（写进 README，不假装已修）**：具名 `dns.lookup` 回调走 C++ getaddrinfo，JS 层拦不住（可解析但无法建立 TCP/UDP）；native addon / `process.binding` 仍可绕过；Cell ctx 仍只有 tools/effect/logger/aegis，普通 DSH 插件不能跑；state runtime 文件在硬杀进程时会残留。
 
@@ -120,7 +120,7 @@
 
 **验收**：SEC-REVIEW 的 Critical/High 全部关闭或有书面接受理由；UI 超时/端口冲突/双实例/退出无残留四条验收全过。
 
-**M3 进展（2026-12-08）**：H1/H2 已完成（HMAC + 旧链迁移告警、`verifyAudit` + 截断 anchor、损坏策略抛错、doctor 字段）；H6 已完成 `normalizeRequest` 词表、session key JSON 化、`always` 只追加单条 grant 并保留请求 version/hash、scope/payload 长度上限；UI 已完成端口回退（47812→+9）和“本页只列运行时申请”的语义提示。现有用户 `policy.json` 仍是 legacy 链（没有强制改写用户策略；下一次 save 自动签 HMAC）。测试 16 文件 93 项全绿。`markUsed` 已改 250ms 批量写；fork env 替换已由 `env.test` 验证。`once` 每次调用重新申请、fs 只代理 4 个入口、双实例共享文件列为书面接受的残余（见 ARCHITECTURE）。M3 完成。
+**M3 进展（2026-12-08）**：H1/H2 已完成（HMAC + 旧链迁移告警、`verifyAudit` + 截断 anchor、损坏策略抛错、doctor 字段）；H6 已完成 `normalizeRequest` 词表、session key JSON 化、`always` 只追加单条 grant 并保留请求 version/hash、scope/payload 长度上限；UI 已完成端口回退（47812→+9）和“本页只列运行时申请”的语义提示。现有用户 `policy.json` 仍是 legacy 链（没有强制改写用户策略；下一次 save 自动签 HMAC）。测试 17 文件 119 项全绿。`markUsed` 已改 250ms 批量写；fork env 替换已由 `env.test` 验证。`once` 每次调用重新申请、fs 只代理 4 个入口、双实例共享文件列为书面接受的残余（见 ARCHITECTURE）。M3 完成。
 
 ### M4 Phase 4 沙箱（条件性，3–5 天，runtime + verifier；当前不排期）
 
@@ -141,7 +141,23 @@
 - 0.2.0：`CHANGELOG`、tag、GitHub Release tgz + SHA256；remote 切 HTTPS 或配 SSH key。
 - `install.ps1` 原子安装（依赖 + bundles + verify-install），禁止无备份整文件重写；卸载验收。
 - 入口：`aegis ui --open` + 开始菜单快捷方式 + 插件详情 `meta.detail` 链接；页面写明“需 DSH 运行”；不承诺页内批准。
-- 文档：README/DISTRIBUTION/ARCHITECTURE 只写真实能力；`npm test` = 16 文件 93 项；无 PATH 时给 `node bin/aegis.mjs` 写法。
+- 文档：README/DISTRIBUTION/ARCHITECTURE 只写真实能力；`npm test` = 17 文件 119 项；无 PATH 时给 `node bin/aegis.mjs` 写法。
+
+## 4.1 0.2.1 安全补丁（已完成，待发布）
+
+v0.2.0 已在 GitHub 标为 prerelease，并加安全警告。0.2.1 目标修 P0：
+
+- L1 core 只按包名信任 → profile 内伪造 `@deepseek-ai/*` 必须 pending/非 core。
+- L2 `planApply` 不得 drop `dsh-aegis` 自举 bundle。
+- L3 patch insert 使用与 DSH 同款 YAML 解析（块式/流式都识别，解析失败 fail-closed）。
+- L8 `testMode` 必须同时有环境变量 `AEGIS_TEST_MODE=1`，profile config 单独不够。
+- S2 fetch 禁用自动 redirect，逐跳校验 scope。
+- S3 `decisions/<id>.json` 加 HMAC，未签名/坏签名拒绝。
+- S1 Cell 启动前拒绝 pluginDir 内 reparse point/hardlink。
+- S4 执行只认 canonicalPath，审批后路径变化拒绝。
+- S5 `contentHash` 覆盖 test/docs，symlink/junction 绑定目标内容。
+
+**完成（2026-12-11）**：上述 P0 全部落；另修 S10 `argsAllow` 全参数检查、L6 doctor 伪造 runtime 不能 ACTIVE。测试 **17 文件 119 项全绿**；真实 DSH Cell 冒烟通过（`[aegis] cell started test:test-plugin` + `registered demo_echo/demo_read`，Electron fork 为 Node）。0.2.1 待 tag/Release；v0.2.0 保持 prerelease + 安全警告。
 
 ## 5. 决策点（需要人或评审拍板）
 
@@ -171,7 +187,7 @@
 
 ## 7. 未来 72 小时
 
-1. 已完成 M0（`aegis-stage` 加载 Aegis、CI 全量、deploy 脚本）与 M1（C1/C2/C3/C4，16 文件 93 项全绿）；staging E2E 已验证未批准 Cell 不 fork、无 token 401。
+1. 已完成 M0（`aegis-stage` 加载 Aegis、CI 全量、deploy 脚本）与 M1（C1/C2/C3/C4，17 文件 119 项全绿）；staging E2E 已验证未批准 Cell 不 fork、无 token 401。
 2. 做 M2 剩余：B 路线守卫插件（监听 plugin-manager 变更）或 DSH 上游 admission 提案；补 gate-e2e。
 3. 做 M3：H1/H2 策略/审计 HMAC、fs shim 覆盖、once/session/always、UI 语义与端口回退。
 4. desktop 从 `dsh-plugins` 元包迁到 profile-patch 后再启用；M3 未过不动 desktop。

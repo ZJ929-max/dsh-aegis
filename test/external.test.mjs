@@ -61,6 +61,12 @@ check('参数白名单生效', () => {
   assert.equal(r.code, 'ARG_NOT_ALLOWED')
 })
 
+check('额外参数也被白名单拒绝', () => {
+  const r = runExternal('fake', ['--version', '--evil'])
+  assert.equal(r.ok, false)
+  assert.equal(r.code, 'ARG_NOT_ALLOWED')
+})
+
 check('probeBackends 读取 verified 缓存', () => {
   const file = path.join(tmp, 'aegis', 'sandbox-probe.json')
   fs.mkdirSync(path.dirname(file), { recursive: true })
