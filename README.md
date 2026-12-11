@@ -1,5 +1,7 @@
 # dsh-aegis
 
+> **English:** A permission gate for DeepSeek Harness plugins: capabilities are granted, not assumed.
+
 DSH 插件权限模型补齐（Aegis）：第三方插件默认进入零权限 Native Cell，所有敏感操作由 Broker 在运行时向用户申请，不修改插件源码。加载门是启动前的 preflight；运行中 plugin-manager/HMR 由 B 路线 guard 事后 disable 并审计 `guard-disabled`，但条目已经 import——这个 fail-open 窗口已在 `docs/reviews/SEC-REVIEW.md` 明确记录，不对外宣称运行时不可绕过。
 
 ## 安装
